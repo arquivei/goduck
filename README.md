@@ -183,6 +183,13 @@ and [configuration](pipeline/config.go) for the supported setup, and the
 [BigQuery example](pipeline/bigquerysink/example/main.go) for a sink usage example.
 External integrations require their own credentials and resources.
 
+The Elasticsearch sink sends one bulk request per nonempty `Store` call by
+default. Use `elasticsink.MustNew(client, elasticsink.WithMaxBulkActions(500))`
+to send at most 500 index or delete actions per request. The limit must be
+positive. Each index or delete counts once regardless of document size.
+Requests run in input order and stop on the first error the sink cannot
+ignore. If a later request fails, earlier writes may already have succeeded.
+
 ## Development
 
 Run these commands from the repository root:
