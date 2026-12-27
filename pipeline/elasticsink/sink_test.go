@@ -15,6 +15,7 @@ import (
 	"github.com/olivere/elastic/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -175,16 +176,8 @@ func TestAddBulk(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			httpServer := httptest.NewServer(test.httpHandler)
-			defer httpServer.Close()
-			client, err := elastic.NewSimpleClient(
-				elastic.SetURL(httpServer.URL),
-				elastic.SetHttpClient(httpServer.Client()),
-			)
-			assert.NoError(t, err)
-			sink := MustNew(client)
-
-			err = sink.Store(context.Background(), test.input...)
+			sink := newTestSink(t, test.httpHandler)
+			err := sink.Store(context.Background(), test.input...)
 
 			if test.expectedError != "" {
 				assert.EqualError(t, errors.GetRootError(err), test.expectedError)
@@ -194,6 +187,93 @@ func TestAddBulk(t *testing.T) {
 			test.httpHandler.AssertExpectations(t)
 		})
 	}
+}
+
+func newTestSink(t *testing.T, handler *mockServer, options ...Option) pipeline.Sink {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	client, err := elastic.NewSimpleClient(
+		elastic.SetURL(server.URL),
+		elastic.SetHttpClient(server.Client()),
+	)
+	require.NoError(t, err)
+	return MustNew(client, options...)
+}
+
+func TestMaxBulkActions(t *testing.T) {
+	const (
+		ok    = `{"errors":false}`
+		index = `{"index":{"_id":"ID1","_index":"index1"}}
+{"a":1}`
+		remove = `{"delete":{"_id":"old","_index":"index1"}}`
+	)
+	input := []pipeline.SinkMessage{
+		IndexMessage{ID: testDocumentID, Index: testIndex, Document: map[string]int{"a": 1}},
+		DeleteMessage{ID: "old", Index: testIndex},
+		IndexMessage{ID: testDocumentID, Index: testIndex, Document: map[string]int{"a": 1}},
+	}
+
+	t.Run("mixed actions and partial final batch", func(t *testing.T) {
+		server := new(mockServer)
+		mock.InOrder(
+			server.On("ServeHTTP", "/_bulk", index+"\n"+remove).Once().Return(ok, http.StatusOK),
+			server.On("ServeHTTP", "/_bulk", index).Once().Return(ok, http.StatusOK),
+		)
+		sink := newTestSink(t, server, WithMaxBulkActions(2))
+		require.NoError(t, sink.Store(t.Context(), input...))
+		server.AssertExpectations(t)
+	})
+
+	t.Run("ignored delete error does not stop later batches", func(t *testing.T) {
+		server := new(mockServer)
+		missing := `{"errors":true,"items":[{"delete":{"status":404,"error":{"type":"index_not_found_exception"}}}]}`
+		mock.InOrder(
+			server.On("ServeHTTP", "/_bulk", remove).Once().Return(missing, http.StatusOK),
+			server.On("ServeHTTP", "/_bulk", index).Once().Return(ok, http.StatusOK),
+		)
+		sink := newTestSink(t, server, WithMaxBulkActions(1), WithIgnoreIndexNotFoundOnDelete())
+		require.NoError(t, sink.Store(t.Context(), input[1:]...))
+		server.AssertExpectations(t)
+	})
+
+	t.Run("stop at the first failed batch", func(t *testing.T) {
+		server := new(mockServer)
+		failure := `{"errors":true,"items":[{"delete":{"status":400,"error":{"type":"bad_request"}}}]}`
+		mock.InOrder(
+			server.On("ServeHTTP", "/_bulk", index).Once().Return(ok, http.StatusOK),
+			server.On("ServeHTTP", "/_bulk", remove).Once().Return(failure, http.StatusOK),
+		)
+		sink := newTestSink(t, server, WithMaxBulkActions(1))
+		err := sink.Store(t.Context(), input...)
+		require.EqualError(t, errors.GetRootError(err), "some items failed to be stored")
+		assert.Equal(t, errors.SeverityRuntime, errors.GetSeverity(err))
+		server.AssertNumberOfCalls(t, "ServeHTTP", 2)
+	})
+
+	t.Run("validate all messages before sending", func(t *testing.T) {
+		server := new(mockServer)
+		sink := newTestSink(t, server, WithMaxBulkActions(1))
+		err := sink.Store(t.Context(), input[0], DeleteMessage{Index: testIndex})
+		require.EqualError(t, errors.GetRootError(err), "mandatory ID")
+		assert.Equal(t, errors.SeverityInput, errors.GetSeverity(err))
+		server.AssertNumberOfCalls(t, "ServeHTTP", 0)
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		server := new(mockServer)
+		sink := newTestSink(t, server, WithMaxBulkActions(1))
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, sink.Store(ctx, input...), context.Canceled)
+		server.AssertNumberOfCalls(t, "ServeHTTP", 0)
+	})
+
+	t.Run("invalid limit", func(t *testing.T) {
+		for _, n := range []int{0, -1} {
+			assert.Panics(t, func() { newTestSink(t, new(mockServer), WithMaxBulkActions(n)) })
+		}
+	})
 }
 
 type mockServer struct {

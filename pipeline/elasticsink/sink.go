@@ -2,6 +2,7 @@ package elasticsink
 
 import (
 	"context"
+	"slices"
 
 	"github.com/arquivei/goduck/pipeline"
 
@@ -32,7 +33,8 @@ type DeleteMessage struct {
 }
 
 type elasticSink struct {
-	client *elastic.Client
+	client         *elastic.Client
+	maxBulkActions int
 
 	deleteOptions struct {
 		IgnoreIndexNotFoundError bool
@@ -65,40 +67,37 @@ func (e *elasticSink) Store(ctx context.Context, input ...pipeline.SinkMessage) 
 		return nil
 	}
 
-	bulkRequest := e.client.Bulk()
-	for _, message := range input {
+	// Validate every message before sending any part of the batch.
+	items := make([]elastic.BulkableRequest, len(input))
+	for i, message := range input {
+		var err error
 		switch sinkMessage := message.(type) {
 		case IndexMessage:
-			item, err := newIndexBulkItem(sinkMessage)
-			if err != nil {
-				return errors.E(op, err)
-			}
-			bulkRequest.Add(item)
+			items[i], err = newIndexBulkItem(sinkMessage)
 		case DeleteMessage:
-			item, err := newDeleteBulkItem(sinkMessage)
-			if err != nil {
-				return errors.E(op, err)
-			}
-			bulkRequest.Add(item)
+			items[i], err = newDeleteBulkItem(sinkMessage)
 		default:
 			return errors.E(op, "message should have type elasticsink.SinkMessage", errors.SeverityInput)
 		}
+		if err != nil {
+			return errors.E(op, err)
+		}
 	}
 
-	response, err := bulkRequest.Do(ctx)
-	if err != nil {
-		return errors.E(op, err, errors.SeverityRuntime)
+	limit := e.maxBulkActions
+	if limit == 0 {
+		limit = len(items)
 	}
-
-	if response.Errors {
-		// One or more errors happened, but because we could
-		// be ignoring some of them we must check the errors.
-		// Let's extract the errors that are not ignored and
-		// return a new error with only those errors. If no
-		// error is returned here, than just return success.
-		errs := e.extractErrorsFromBulkItems(response)
-		if len(errs) > 0 {
-			return errors.E(op, "some items failed to be stored", errors.SeverityRuntime, errors.KV("errors", errs))
+	for batch := range slices.Chunk(items, limit) {
+		response, err := e.client.Bulk().Add(batch...).Do(ctx)
+		if err != nil {
+			return errors.E(op, err, errors.SeverityRuntime)
+		}
+		if response.Errors {
+			errs := e.extractErrorsFromBulkItems(response)
+			if len(errs) > 0 {
+				return errors.E(op, "some items failed to be stored", errors.SeverityRuntime, errors.KV("errors", errs))
+			}
 		}
 	}
 	return nil
