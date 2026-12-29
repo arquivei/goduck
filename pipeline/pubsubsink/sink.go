@@ -66,7 +66,9 @@ func (s *Sink) getTopic(ctx context.Context, topicID string) (topic topicGateway
 	return topic, topic.Stop, nil
 }
 
-// Store stores messages in a pubsub topic. It returns an error if any of the messages return an error.
+// Store queues the batch before waiting for publish results so the client can
+// group messages for each topic. Some messages may succeed when Store returns
+// a publish error.
 func (s *Sink) Store(ctx context.Context, messages ...pipeline.SinkMessage) error {
 	op := errors.Op("pubsubsink.Sink.Store")
 
@@ -78,6 +80,9 @@ func (s *Sink) Store(ctx context.Context, messages ...pipeline.SinkMessage) erro
 		}
 	}()
 
+	// Resolve all destinations before publishing so a bad topic or message
+	// does not leave valid messages from the same batch partially published.
+	batch := make([]SinkMessage, 0, len(messages))
 	for _, msg := range messages {
 		sinkMsg, ok := msg.(SinkMessage)
 		if !ok {
@@ -87,11 +92,8 @@ func (s *Sink) Store(ctx context.Context, messages ...pipeline.SinkMessage) erro
 			return errors.E(op, "topic is empty")
 		}
 
-		topic, ok := topicStorage[sinkMsg.Topic]
-		if !ok {
-			var closeFunc func()
-			var err error
-			topic, closeFunc, err = s.getTopic(ctx, sinkMsg.Topic)
+		if _, ok := topicStorage[sinkMsg.Topic]; !ok {
+			topic, closeFunc, err := s.getTopic(ctx, sinkMsg.Topic)
 			if err != nil {
 				return errors.E(op, err)
 			}
@@ -99,12 +101,26 @@ func (s *Sink) Store(ctx context.Context, messages ...pipeline.SinkMessage) erro
 			closeTopics = append(closeTopics, closeFunc)
 		}
 
-		_, err := topic.Publish(ctx, &pubsub.Message{
-			Data: sinkMsg.Msg,
-		}).Get(ctx)
-		if err != nil {
-			return errors.E(op, err)
+		batch = append(batch, sinkMsg)
+	}
+
+	results := make([]publishResult, 0, len(batch))
+	var publishErr error
+	for _, msg := range batch {
+		if err := ctx.Err(); err != nil {
+			publishErr = err
+			break
 		}
+		result := topicStorage[msg.Topic].Publish(ctx, &pubsub.Message{Data: msg.Msg})
+		results = append(results, result)
+	}
+	for _, result := range results {
+		if _, err := result.Get(ctx); err != nil && publishErr == nil {
+			publishErr = err
+		}
+	}
+	if publishErr != nil {
+		return errors.E(op, publishErr)
 	}
 	return nil
 }
