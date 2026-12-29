@@ -8,6 +8,8 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"github.com/arquivei/goduck/pipeline"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -137,15 +139,13 @@ func TestSink_Store(t *testing.T) {
 		{
 			name: "error - publish fails",
 			setupMock: func(m *MockPubsubClientGateway) {
-				expectTopicPublishes(t, m, testTopicID, errors.New("error"), "message1")
+				expectTopicPublishes(t, m, testTopicID, errors.New("error"), "message1", "message2")
 			},
 			args: args{
 				ctx: context.Background(),
 				messages: []pipeline.SinkMessage{
-					SinkMessage{
-						Topic: testTopicID,
-						Msg:   []byte("message1"),
-					},
+					SinkMessage{Topic: testTopicID, Msg: []byte("message1")},
+					SinkMessage{Topic: testTopicID, Msg: []byte("message2")},
 				},
 			},
 			wantErr: true,
@@ -202,13 +202,64 @@ func expectTopicPublishes(t *testing.T, gateway *MockPubsubClientGateway, topicI
 	topic.EXPECT().Exists(context.Background()).Return(true, nil).Once()
 	topic.EXPECT().Stop().Once()
 
+	publishCalls := make([]*mock.Call, 0, len(messages))
+	getCalls := make([]*mock.Call, 0, len(messages))
 	for _, message := range messages {
 		result := newMockPublishResult(t)
-		topic.EXPECT().Publish(context.Background(), &pubsub.Message{
+		publish := topic.EXPECT().Publish(context.Background(), &pubsub.Message{
 			Data: []byte(message),
 		}).Return(result).Once()
-		result.EXPECT().Get(context.Background()).Return(message, publishError).Once()
+		publishCalls = append(publishCalls, publish)
+		get := result.EXPECT().Get(context.Background()).Return(message, publishError).Once()
+		getCalls = append(getCalls, get)
 	}
+	for _, get := range getCalls {
+		get.NotBefore(publishCalls...)
+	}
+}
+
+func TestStoreDoesNotPublishBeforeVerifyingEveryTopic(t *testing.T) {
+	ctx := t.Context()
+	gateway := NewMockPubsubClientGateway(t)
+	valid := newMockTopicGateway(t)
+	missing := newMockTopicGateway(t)
+
+	gateway.EXPECT().Topic(testTopicID).Return(valid).Once()
+	valid.EXPECT().Exists(ctx).Return(true, nil).Once()
+	valid.EXPECT().Stop().Once()
+
+	gateway.EXPECT().Topic("missing").Return(missing).Once()
+	missing.EXPECT().Exists(ctx).Return(false, nil).Once()
+
+	sink := &Sink{pubsubClient: gateway}
+	err := sink.Store(ctx,
+		SinkMessage{Topic: testTopicID, Msg: []byte("first")},
+		SinkMessage{Topic: "missing", Msg: []byte("second")},
+	)
+	require.ErrorContains(t, err, "topic does not exist")
+}
+
+func TestStoreStopsQueueingWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	gateway := NewMockPubsubClientGateway(t)
+	topic := newMockTopicGateway(t)
+	result := newMockPublishResult(t)
+
+	gateway.EXPECT().Topic(testTopicID).Return(topic).Once()
+	topic.EXPECT().Exists(ctx).Return(true, nil).Once()
+	topic.EXPECT().Publish(ctx, &pubsub.Message{Data: []byte("first")}).
+		Run(func(context.Context, *pubsub.Message) { cancel() }).
+		Return(result).Once()
+	result.EXPECT().Get(ctx).Return("", context.Canceled).Once()
+	topic.EXPECT().Stop().Once()
+
+	sink := &Sink{pubsubClient: gateway}
+	err := sink.Store(ctx,
+		SinkMessage{Topic: testTopicID, Msg: []byte("first")},
+		SinkMessage{Topic: testTopicID, Msg: []byte("second")},
+	)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestMustNew(t *testing.T) {
